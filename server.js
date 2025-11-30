@@ -242,50 +242,45 @@
 //   console.log(`📂 Demo file (for judges): ${DEMO_FILE_URL}`);
 // });
 
+// server.js
 
+
+
+// server.js (SendGrid version)
 require("dotenv").config();
 const express = require("express");
 const bodyParser = require("body-parser");
 const axios = require("axios");
 const fs = require("fs");
 const path = require("path");
-const nodemailer = require("nodemailer");
 const { v4: uuidv4 } = require("uuid");
 
 const { extractStructuredAI } = require("./utils/extractor");
 const { buildCliqCard } = require("./format/cliqCard");
 
+const sgMail = require("@sendgrid/mail");
+if (process.env.SENDGRID_API_KEY) sgMail.setApiKey(process.env.SENDGRID_API_KEY);
+
 const app = express();
 app.use(bodyParser.json({ limit: "2mb" }));
-app.use(express.urlencoded({ extended: true })); // for email form posts
+app.use(express.urlencoded({ extended: true }));
 
-/* ===========================
-   CONFIG
-   =========================== */
+/* CONFIG */
 const GROQ_KEY = process.env.GROQ_API_KEY || "";
 const GROQ_MODEL = process.env.GROQ_MODEL || "llama-3.1-8b-instant";
 const PORT = process.env.PORT || 5000;
 const PUBLIC_URL = process.env.PUBLIC_URL || `http://localhost:${PORT}`;
 
-/* ===========================
-   Demo file (local screenshot path)
-   =========================== */
-const DEMO_FILE_PATH = path.join(__dirname, "demo-screenshot.png");
-// If your screenshot is located at /mnt/data/... keep the path:
+/* Demo screenshot path (optional) */
 const DEMO_FILE_LOCAL = "/mnt/data/245f4246-6242-470f-82e5-cab12533fc24.png";
 
-/* ===========================
-   In-memory store
-   (For demo only — replace with DB or S3 in production)
-   =========================== */
+/* In-memory store (demo only) */
 const STORE = {};
 function saveToStore(id, payload) {
   STORE[id] = { ...payload, createdAt: new Date().toISOString() };
 }
 
-/* ===========================
-   FALLBACK SUMMARIZER
-   =========================== */
+/* FALLBACK */
 async function fakeAISummary(text) {
   const sampleSummary = `Summary: ${text.slice(0, 180)}...`;
   return {
@@ -295,12 +290,9 @@ async function fakeAISummary(text) {
   };
 }
 
-/* ===========================
-   CALL GROQ (Primary LLM)
-   =========================== */
+/* CALL GROQ */
 async function callGroq(transcript) {
   if (!GROQ_KEY) throw new Error("Groq API key missing");
-
   const endpoint = "https://api.groq.com/openai/v1/chat/completions";
   const systemPrompt = `
 You are an assistant that summarizes meeting transcripts.
@@ -311,9 +303,7 @@ Return ONLY JSON in the exact shape:
   "action_items": ["..."]
 }
 `;
-
   const userPrompt = `Transcript:\n${transcript}\n\nReturn only the JSON above.`;
-
   const response = await axios.post(
     endpoint,
     {
@@ -333,10 +323,8 @@ Return ONLY JSON in the exact shape:
       timeout: 120000,
     }
   );
-
   const content = response.data.choices?.[0]?.message?.content;
   if (!content) throw new Error("Empty response from Groq");
-
   try {
     return JSON.parse(content);
   } catch (err) {
@@ -347,49 +335,38 @@ Return ONLY JSON in the exact shape:
   }
 }
 
-/* ===========================
-   POST BACK TO ZOHO (helper)
-   =========================== */
+/* POST TO ZOHO */
 async function postToZoho(responseUrl, payload) {
   try {
     let body = payload;
-    if (typeof payload === "string") {
-      body = { output: { text: payload } };
-    }
+    if (typeof payload === "string") body = { output: { text: payload } };
     await axios.post(responseUrl, body, { headers: { "Content-Type": "application/json" } });
   } catch (err) {
     console.error("❌ Failed posting to Zoho:", err.response?.data || err.message || err);
   }
 }
 
-/* ===========================
-   MAIN HANDLER
-   =========================== */
+/* MAIN HANDLER */
 app.post("/summarizemeeting", async (req, res) => {
   try {
     const payload = req.body || {};
     const responseUrl = payload.response_url;
     const args = (payload?.params?.arguments || "").trim();
-
     console.log("📩 Zoho Request received:", { user: payload?.user, hasArgs: !!args });
 
-    // Immediate ack
+    // Acknowledge immediately
     res.json({ text: "⏳ Summarizing your meeting... (you'll get the result here shortly)" });
 
     if (!responseUrl) {
       console.warn("⚠️ No response_url provided by Zoho. Cannot post back results.");
       return;
     }
-
     if (!args) {
       return postToZoho(responseUrl, {
-        output: {
-          text: "⚠️ Please enter transcript text. Example:\n/summarizemeeting The team reviewed the sprint tasks and assigned owners.",
-        },
+        output: { text: "⚠️ Please enter transcript text. Example:\n/summarizemeeting The team reviewed the sprint tasks and assigned owners." },
       });
     }
 
-    // Background processing
     (async () => {
       let aiResult;
       try {
@@ -408,7 +385,6 @@ app.post("/summarizemeeting", async (req, res) => {
       aiResult.key_decisions = aiResult.key_decisions || [];
       aiResult.action_items = aiResult.action_items || [];
 
-      // Save to store and generate id
       const summaryId = uuidv4();
       saveToStore(summaryId, {
         transcript: args,
@@ -417,29 +393,23 @@ app.post("/summarizemeeting", async (req, res) => {
         action_items: aiResult.action_items,
       });
 
-      // Build Cliq card with email link (PUBLIC_URL must be set for remote access)
       const cliqCard = buildCliqCard({
         summary: aiResult.summary,
         key_decisions: aiResult.key_decisions,
         action_items: aiResult.action_items,
         summaryId,
-        demo_file_url: null, // keep null so no demo screenshot is shown
+        demo_file_url: null,
       });
 
       await postToZoho(responseUrl, cliqCard);
     })();
   } catch (outerErr) {
     console.error("Fatal error in /summarizemeeting handler:", outerErr);
-    try {
-      res.status(500).json({ text: "❌ Internal server error" });
-    } catch (e) {}
+    try { res.status(500).json({ text: "❌ Internal server error" }); } catch (e) {}
   }
 });
 
-/* ===========================
-   EMAIL FORM (web UI) - small demo page
-   =========================== */
-// prettier /email-form (replace your existing app.get("/email-form", ...) handler)
+/* EMAIL FORM */
 app.get("/email-form", (req, res) => {
   const id = req.query.id || "";
   if (!id || !STORE[id]) {
@@ -514,9 +484,6 @@ app.get("/email-form", (req, res) => {
       const summary = document.getElementById('summaryPreview').innerText;
       const summaryId = ${JSON.stringify(id)};
 
-      // Pre-fill recipient if the summary contains common emails (optional heuristic)
-      // toInput.value = 'alice@example.com'; // you can set a default
-
       function showAlert(type, text){
         alertBox.style.display = 'block';
         alertBox.className = 'alert ' + (type === 'error' ? 'error' : 'success');
@@ -572,11 +539,8 @@ app.get("/email-form", (req, res) => {
             const text = (data && data.error) ? data.error : 'Failed to send email';
             showAlert('error', text);
           } else {
-            // success
             const msg = (data && data.ok) ? 'Email sent successfully.' : (data && data.info ? 'Email sent.' : 'Email sent successfully.');
             showAlert('success', msg);
-            // clear input optionally:
-            // toInput.value = '';
           }
         } catch (err) {
           showAlert('error', 'Network error: ' + (err.message || err));
@@ -589,16 +553,12 @@ app.get("/email-form", (req, res) => {
     </script>
   </body>
   </html>
-  `;
+  `; // (keep your existing HTML string or copy the previous one)
   res.setHeader("Content-Type", "text/html");
   res.send(html);
 });
 
-
-/* ===========================
-   EMAIL SEND ENDPOINT
-   =========================== */
-// JSON-returning POST endpoint for AJAX form (replace existing /email-summary)
+/* EMAIL SEND ENDPOINT (SendGrid) */
 app.post("/email-summary", express.urlencoded({ extended: true }), async (req, res) => {
   try {
     const id = req.body.id;
@@ -611,7 +571,7 @@ app.post("/email-summary", express.urlencoded({ extended: true }), async (req, r
     const subject = `Meeting Summary - ${new Date().toLocaleDateString()}`;
     const html = `
       <h3>Meeting Summary</h3>
-      <p>${(item.summary || "").replace(/\\n/g, "<br/>")}</p>
+      <p>${(item.summary || "").replace(/\n/g, "<br/>")}</p>
       <h4>Key Decisions</h4>
       <ul>${(item.key_decisions || []).map(d => `<li>${d}</li>`).join("")}</ul>
       <h4>Action Items</h4>
@@ -620,49 +580,52 @@ app.post("/email-summary", express.urlencoded({ extended: true }), async (req, r
       <small>Generated: ${item.createdAt}</small>
     `;
 
-    // prepare transporter
-    const transporter = nodemailer.createTransport({
-      host: process.env.EMAIL_HOST,
-      port: Number(process.env.EMAIL_PORT || 587),
-      secure: false,
-      auth: {
-        user: process.env.EMAIL_USER,
-        pass: process.env.EMAIL_PASS,
-      },
-    });
+    // recipients
+    const recipients = to.split(",").map(s => s.trim()).filter(Boolean);
+    if (recipients.length === 0) return res.status(400).json({ error: "No valid recipients provided." });
 
-    // attach demo image if exists
-    const attachments = [];
+    // optional attachment
+    let attachments = [];
     if (fs.existsSync(DEMO_FILE_LOCAL)) {
+      const fileContent = fs.readFileSync(DEMO_FILE_LOCAL).toString("base64");
       attachments.push({
+        content: fileContent,
         filename: path.basename(DEMO_FILE_LOCAL),
-        path: DEMO_FILE_LOCAL,
-        cid: 'demo_screenshot'
+        type: "image/png",
+        disposition: "inline",
+        content_id: "demo_screenshot",
       });
     }
 
-    const mailOpts = {
-      from: process.env.FROM_EMAIL || process.env.EMAIL_USER,
-      to,
-      subject,
-      html,
-      attachments,
-    };
+    const results = [];
+    for (const r of recipients) {
+      const msg = {
+        to: r,
+        from: process.env.FROM_EMAIL || process.env.EMAIL_USER,
+        subject,
+        html,
+        attachments: attachments.length ? attachments : undefined,
+      };
+      try {
+        const response = await sgMail.send(msg);
+        results.push({ to: r, ok: true, info: response && response[0] ? response[0].statusCode : "sent" });
+      } catch (sgErr) {
+        const detail = sgErr && sgErr.response && sgErr.response.body ? sgErr.response.body : (sgErr.message || String(sgErr));
+        console.error("SendGrid send failed for", r, detail);
+        results.push({ to: r, ok: false, error: detail });
+      }
+    }
 
-    const info = await transporter.sendMail(mailOpts);
+    const okCount = results.filter(r => r.ok).length;
+    return res.json({ ok: okCount > 0, results });
 
-    // Return structured JSON for the UI
-    return res.json({ ok: true, info: info.response || info.messageId || info });
   } catch (err) {
     console.error("email-summary failed:", err);
-    return res.status(500).json({ error: "Failed to send email: " + (err.message || err) });
+    return res.status(500).json({ error: "Failed to send email: " + (err.message || String(err)) });
   }
 });
 
-
-/* ===========================
-   HEALTH CHECK
-   =========================== */
+/* HEALTH CHECK */
 app.get("/", (req, res) => {
   res.send({
     status: "✅ Meeting summarizer running",
@@ -670,9 +633,7 @@ app.get("/", (req, res) => {
   });
 });
 
-/* ===========================
-   START SERVER
-   =========================== */
+/* START */
 app.listen(PORT, () => {
   console.log(`🚀 Server running on port ${PORT}`);
   console.log(`📡 PUBLIC_URL: ${PUBLIC_URL}`);
